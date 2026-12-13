@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "noexit"
+version = "0.1.0"
+description = "Batch-1 LLM decode, dense and MoE, as one persistent CUDA kernel"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.6", "safetensors", "huggingface_hub", "ninja"]
+
+[project.optional-dependencies]
+bench = ["transformers>=4.51"]
+test = ["pytest", "transformers>=4.51"]
+
+[tool.setuptools]
+packages = ["noexit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
