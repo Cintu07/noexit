@@ -33,7 +33,10 @@ constexpr int CONS_THREADS = 32 * NCONS;
 constexpr int NTHREADS = CONS_THREADS + 32;
 constexpr int PAGE_ELEMS = 8192;  // bf16 elements per page
 constexpr int PAGE_BYTES = PAGE_ELEMS * 2;
-constexpr int NPAGES = 5;
+#ifndef NOEXIT_NPAGES
+#define NOEXIT_NPAGES 5  // depth of the weight ring; 5 is the most that fits next to everything else
+#endif
+constexpr int NPAGES = NOEXIT_NPAGES;
 constexpr int XS_FLOATS = 4096;
 constexpr int MAX_E = 64;
 constexpr int MAX_TOPK = 8;

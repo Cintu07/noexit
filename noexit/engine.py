@@ -10,28 +10,38 @@ import torch
 from . import schedule as sched
 from .model import ModelConfig, load_config, load_weights, resolve, rope_tables
 
-_EXT = None
+_EXTS: dict = {}
 _CSRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "csrc")
 
 
-def extension(debug: bool = False):
-    """Compile the CUDA extension on first use (cached by torch under ~/.cache/torch_extensions)."""
-    global _EXT
-    if _EXT is None:
+def extension(debug: bool = False, defines: dict | None = None):
+    """Compile the CUDA extension on first use (cached by torch under ~/.cache/torch_extensions).
+
+    `defines` sets build-time macros such as NOEXIT_NPAGES; each distinct
+    set builds its own module, so variants can be compared in one process.
+    """
+    defines = dict(defines or {})
+    key = (debug, tuple(sorted(defines.items())))
+    if key not in _EXTS:
         from torch.utils.cpp_extension import load
 
         major, minor = torch.cuda.get_device_capability()
         flags = ["-O3", "-std=c++20", f"-gencode=arch=compute_{major}{minor},code=sm_{major}{minor}", "-lineinfo"]
+        name = "noexit_C"
+        for k, v in sorted(defines.items()):
+            flags.append(f"-D{k}={v}")
+            name += f"_{k.lower().removeprefix('noexit_')}{v}"
         if debug:
             flags.append("-DNOEXIT_TIMEOUT_CYCLES=200000000ll")
-        _EXT = load(
-            name="noexit_C" + ("_debug" if debug else ""),
+            name += "_debug"
+        _EXTS[key] = load(
+            name=name,
             sources=[os.path.join(_CSRC, "noexit.cu")],
             extra_cuda_cflags=flags,
             extra_include_paths=[_CSRC],
             verbose=bool(os.environ.get("NOEXIT_VERBOSE_BUILD")),
         )
-    return _EXT
+    return _EXTS[key]
 
 
 def peak_bandwidth(gib: float = 1.0, reps: int = 20) -> float:
@@ -78,11 +88,12 @@ class Engine:
     """
 
     def __init__(self, model: str, max_pos: int = 2048, nsplit: int = 3, n_sms: int | None = None,
-                 device: str = "cuda", weights: dict | None = None, debug: bool = False):
+                 device: str = "cuda", weights: dict | None = None, debug: bool = False,
+                 defines: dict | None = None):
         self.path = resolve(model)
         self.cfg = cfg = load_config(self.path)
         self.device = torch.device(device)
-        self.ext = extension(debug)
+        self.ext = extension(debug, defines)
         consts = self.ext.constants()
         sched.check(cfg, consts)
         props = torch.cuda.get_device_properties(self.device)
