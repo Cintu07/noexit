@@ -264,8 +264,12 @@ __device__ void consume_pages(const Params &p, Smem &s, int op, int layer, int a
 }
 
 // Pick the top-k experts from s.rlogit and softmax their logits (Granite/Mixtral style).
-__device__ void route(const Params &p, Smem &s, int layer, int rb) {
+__device__ void route(const Params &p, Smem &s, int layer, int step, int rb) {
     const Cfg &c = p.c;
+    // block 0 keeps every step's logits, choices and gates so tests can replay them
+    float *dbg = p.route_dbg + ((size_t)(p.start_step + step) * c.L + layer) * (2 * c.TOPK + c.E);
+    if (blockIdx.x == 0)
+        for (int e = 0; e < c.E; e++) dbg[2 * c.TOPK + e] = s.rlogit[e];
     float vals[MAX_TOPK];
     unsigned long long used = 0;
     for (int k = 0; k < c.TOPK; k++) {
@@ -280,12 +284,8 @@ __device__ void route(const Params &p, Smem &s, int layer, int rb) {
     float mx = vals[0], den = 0;
     for (int k = 0; k < c.TOPK; k++) den += expf(vals[k] - mx);
     for (int k = 0; k < c.TOPK; k++) s.gate[rb][k] = expf(vals[k] - mx) / den;
-    if (blockIdx.x == 0) {
-        for (int k = 0; k < c.TOPK; k++) {
-            p.route_dbg[layer * 2 * c.TOPK + k] = (float)s.sel[rb][k];
-            p.route_dbg[layer * 2 * c.TOPK + c.TOPK + k] = s.gate[rb][k];
-        }
-    }
+    if (blockIdx.x == 0)
+        for (int k = 0; k < c.TOPK; k++) dbg[k] = (float)s.sel[rb][k], dbg[c.TOPK + k] = s.gate[rb][k];
 }
 
 __device__ __forceinline__ void signal(const Params &p, int ctr, int tid) {
@@ -519,7 +519,7 @@ __device__ __forceinline__ void run_instr(const Params &p, Smem &s, const Instr 
         consumer_sync<CONS_THREADS>();
         int rb = routes & 1;
         if (tid == 0) {
-            route(p, s, in.layer, rb);
+            route(p, s, in.layer, step, rb);
             __threadfence_block();
             s.route_seq = routes + 1;
         }

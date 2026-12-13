@@ -105,7 +105,7 @@ class Engine:
         self.attn_o = torch.zeros(cfg.NQ * cfg.HD, **f32)
         self.h = torch.zeros(max(cfg.I, cfg.TOPK * cfg.IE), **f32)
         self.logits = torch.zeros(cfg.V, **f32)
-        self.route_dbg = torch.zeros(max(cfg.L * 2 * cfg.TOPK, 1), **f32)
+        self.route_dbg = torch.zeros(max(max_pos * cfg.L * (2 * cfg.TOPK + cfg.E), 1), **f32)
         self.argmax = torch.zeros(max_pos, dtype=torch.int64, **dev)
         self.tokens = torch.zeros(max_pos + 1, dtype=torch.int32, **dev)
         self.prompt = torch.zeros(max_pos, dtype=torch.int32, **dev)
@@ -122,6 +122,13 @@ class Engine:
             self.rope_sin, self.kcache, self.vcache, self.x, self.qkv, self.attn_part, self.attn_o, self.h,
             self.logits, self.route_dbg, self.argmax, self.tokens, self.prompt, self.ctr, self.instrs,
             self.instr_off)] + [0]
+
+    def routes(self, n_steps: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """What the routers did on device in steps 0 .. n_steps - 1: the chosen experts
+        as int64 [n_steps, L, TOPK] and the router logits as [n_steps, L, E]."""
+        c = self.cfg
+        d = self.route_dbg[: n_steps * c.L * (2 * c.TOPK + c.E)].view(n_steps, c.L, -1)
+        return d[..., : c.TOPK].long(), d[..., 2 * c.TOPK :]
 
     def set_prompt(self, ids: list[int]) -> None:
         if not 1 <= len(ids) < self.max_pos:

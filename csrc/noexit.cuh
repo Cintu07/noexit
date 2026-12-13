@@ -61,7 +61,7 @@ struct Params {
     float *attn_o;                                  // [NQ HD]
     float *h;                                       // [max(I, TOPK IE)]
     float *logits;                                  // [V], last step only
-    float *route_dbg;                               // [L, 2 TOPK]: expert ids and gates
+    float *route_dbg;                               // [max_pos, L, 2 TOPK + E]: expert ids, gates, router logits
     unsigned long long *argmax;                     // [n_steps], packed (logit key, ~index)
     int *tokens;                                    // tokens[s] is the input of step s
     const int *prompt;

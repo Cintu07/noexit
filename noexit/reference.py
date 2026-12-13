@@ -29,15 +29,22 @@ class Reference:
         shape = (cfg.L, cfg.NKV, max_pos, cfg.HD)
         self.k = torch.zeros(shape, dtype=torch.bfloat16, device=device)
         self.v = torch.zeros(shape, dtype=torch.bfloat16, device=device)
-        self.routes = []
+        self.routes, self.new_kv = [], []
 
     @torch.no_grad()
-    def step(self, tok: int, pos: int) -> torch.Tensor:
+    def step(self, tok: int, pos: int, force_routes=None, frozen_kv: bool = False) -> torch.Tensor:
+        """Logits for `tok` at `pos`.
+
+        Replay mode, for checking another implementation step by step: with
+        `frozen_kv` the k/v cache is taken as given (load it into self.k and
+        self.v first) and the k and v computed here go to self.new_kv instead;
+        with `force_routes` ([L][TOPK] expert ids) MoE layers use those experts.
+        `self.routes` always records what the reference itself would have picked."""
         c, w = self.cfg, self.w
         mv = lambda W, x: W.float() @ x  # noqa: E731
         G = c.NQ // c.NKV
         x = w["embed"][tok].float() * c.emb_mult
-        self.routes = []
+        self.routes, self.new_kv = [], []
         for l, lw in enumerate(w["layers"]):
             qkv = mv(lw["qkv"], _rms(x, lw["ln1"], c.eps))
             q = qkv[: c.NQ * c.HD].view(c.NQ, c.HD)
@@ -47,8 +54,11 @@ class Reference:
                 q, k = _rms(q, lw["qn"], c.eps), _rms(k, lw["kn"], c.eps)
             q = _rope(q, self.cos[pos], self.sin[pos]) * c.attn_scale
             k = _rope(k, self.cos[pos], self.sin[pos])
-            self.k[l, :, pos] = k.bfloat16()
-            self.v[l, :, pos] = v.bfloat16()
+            if frozen_kv:
+                self.new_kv.append((k, v))
+            else:
+                self.k[l, :, pos] = k.bfloat16()
+                self.v[l, :, pos] = v.bfloat16()
             K = self.k[l, :, : pos + 1].float()  # [NKV, T, HD]
             Vv = self.v[l, :, : pos + 1].float()
             qg = q.view(c.NKV, G, c.HD)
@@ -61,8 +71,11 @@ class Reference:
                 vals, idx = logits.topk(c.TOPK + 1)
                 margin = (vals[c.TOPK - 1] - vals[c.TOPK]).item()  # how close the last pick was to losing
                 vals, idx = vals[: c.TOPK], idx[: c.TOPK]
+                self.routes.append((idx.tolist(), torch.softmax(vals, -1), margin, logits))
+                if force_routes is not None:
+                    idx = torch.as_tensor(list(force_routes[l]), device=logits.device)
+                    vals = logits[idx]
                 gates = torch.softmax(vals, -1)
-                self.routes.append((idx.tolist(), gates, margin))
                 out = torch.zeros_like(x)
                 for e, gt in zip(idx.tolist(), gates):
                     gu = mv(lw["exp_gu"][e], xn).view(-1, 2)
