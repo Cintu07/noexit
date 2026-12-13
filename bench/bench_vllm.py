@@ -22,6 +22,9 @@ def main():
     ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--new", type=int, default=256)
     ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--moe-backend", default=None,
+                    help="vLLM's MoE kernel, e.g. triton; its sm_120 default (FlashInfer CUTLASS) compiles on "
+                         "first use and needs more than the 7 GB a WSL install on a laptop gets")
     ap.add_argument("--out", default=None, help="write results as JSON here")
     a = ap.parse_args()
 
@@ -29,8 +32,9 @@ def main():
     from transformers import AutoTokenizer
 
     ids = AutoTokenizer.from_pretrained(a.model)(PROMPT)["input_ids"]
+    extra = {"moe_backend": a.moe_backend} if a.moe_backend else {}
     llm = LLM(model=a.model, dtype="bfloat16", max_model_len=1024, gpu_memory_utilization=0.6,
-              enable_prefix_caching=False, max_num_seqs=1)
+              enable_prefix_caching=False, max_num_seqs=1, **extra)
     prompt = TokensPrompt(prompt_token_ids=ids)
 
     def run(n):
@@ -49,7 +53,8 @@ def main():
     print(f"{a.model}: vllm {ms:.3f} ms/token  {1e3 / ms:.1f} tok/s")
     if a.out:
         with open(a.out, "w") as f:
-            json.dump({"model": a.model, "engine": "vllm", "new_tokens": a.new, "ms_per_token": ms,
+            json.dump({"model": a.model, "engine": "vllm", "moe_backend": a.moe_backend, "new_tokens": a.new,
+                       "ms_per_token": ms,
                        "tokens": tokens}, f, indent=2)
 
 
