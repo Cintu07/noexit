@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  schedule:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install safetensors huggingface_hub pytest
+      - run: python -m pytest tests/test_schedule.py -q
+
+  kernel-builds:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: compile the megakernel for sm_120 and sm_90
+        run: |
+          for arch in 120 90; do
+            nvcc -O3 -std=c++20 -arch=sm_$arch -DNOEXIT_NO_TORCH -Icsrc -c csrc/noexit.cu -o /tmp/noexit_$arch.o -Xptxas -v 2>&1 | grep -E "error|megakernel|Used" || true
+            test -s /tmp/noexit_$arch.o
+          done
+      - name: compile the microbenchmarks
+        run: |
+          nvcc -O3 -arch=sm_120 bench/bandwidth.cu -o /tmp/bandwidth
+          nvcc -O3 -arch=sm_120 bench/tma_gemv.cu -o /tmp/tma_gemv
