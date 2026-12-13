@@ -43,6 +43,11 @@ constexpr int MAX_TOPK = 8;
 constexpr int MAX_EPL = 4;  // head_dim / 32
 constexpr int MAX_G = 4;    // query heads per kv head
 
+// bytes of upcoming dense pages each SM pulls into L2 while it waits for routing
+#ifndef NOEXIT_BUBBLE_PREFETCH
+#define NOEXIT_BUBBLE_PREFETCH (160 * 1024)
+#endif
+
 #ifndef NOEXIT_TIMEOUT_CYCLES
 #define NOEXIT_TIMEOUT_CYCLES 3000000000ll
 #endif
@@ -186,17 +191,46 @@ __device__ int walk(const Params &p, const Smem &s, Walker &w, int ib, int ie, i
     }
 }
 
+// Expert pages cannot load until the router has run, so DRAM would sit idle
+// for that stretch. Instead, pull this block's next pages that do not depend
+// on routing (the next layer's qkv and o proj) into L2; the ring then finds
+// them there.
+__device__ void prefetch_past_experts(const Params &p, const Walker &w, int ib, int ie) {
+    int i = w.i, step = w.step;
+    int budget = NOEXIT_BUBBLE_PREFETCH;
+    while (budget > 0) {
+        if (++i == ie) {
+            i = ib;
+            if (++step >= p.n_steps) return;
+        }
+        const Instr in = p.instrs[i];
+        if (in.op == OP_EXPERT_UP) return;
+        if (in.op == OP_ATTN || in.op == OP_EXPERT_DOWN) continue;
+        const MV m = mv_for(p, in.op, in.layer);
+        for (int pg = in.a; pg < in.b && budget > 0; pg++) {
+            const int r0 = pg * m.rpp, nr = min(m.rpp, m.rows - r0);
+            prefetch_l2(m.W + (size_t)r0 * m.K, nr * m.K * 2);
+            budget -= nr * m.K * 2;
+        }
+    }
+}
+
 __device__ void producer(const Params &p, Smem &s, int ib, int ie) {
     const uint64_t pol = evict_first_policy();
     Walker ld;
     ld.i = ib;
     uint32_t seq = 0;
+    int prefetched = -1;
     long long t0 = clock64();
     while (true) {
         int pg, selb;
         const int r = walk(p, s, ld, ib, ie, pg, selb);
         if (r == WALK_DONE) break;
         if (r == WALK_BLOCKED) {
+            if (NOEXIT_BUBBLE_PREFETCH > 0 && prefetched != ld.routes) {
+                prefetched = ld.routes;
+                prefetch_past_experts(p, ld, ib, ie);
+            }
             __nanosleep(32);
             if (clock64() - t0 > NOEXIT_TIMEOUT_CYCLES) hang(p, "producer route", -1, ld.routes);
             continue;

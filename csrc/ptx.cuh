@@ -46,6 +46,11 @@ __device__ __forceinline__ uint64_t evict_first_policy() {
     return pol;
 }
 
+// Start pulling `bytes` (a multiple of 16, 16-byte aligned) into L2 without waiting.
+__device__ __forceinline__ void prefetch_l2(const void *src, uint32_t bytes) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+}
+
 __device__ __forceinline__ void tma_load(void *dst, const void *src, uint32_t bytes, uint64_t *bar,
                                          uint64_t pol) {
     asm volatile(
