@@ -1,0 +1,31 @@
+# build output
+build/
+*.o
+*.so
+*.egg-info/
+dist/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# profiler output and renders
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+*.qdrep
+*.mp4
+
+# models and caches
+*.safetensors
+*.gguf
+.cache/
+
+# editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
