@@ -35,7 +35,6 @@ constexpr int PAGE_ELEMS = 8192;  // bf16 elements per page
 constexpr int PAGE_BYTES = PAGE_ELEMS * 2;
 constexpr int NPAGES = 5;
 constexpr int XS_FLOATS = 4096;
-constexpr int MAX_PIECES = 32;
 constexpr int MAX_E = 64;
 constexpr int MAX_TOPK = 8;
 constexpr int MAX_EPL = 4;  // head_dim / 32
@@ -48,7 +47,9 @@ constexpr int MAX_G = 4;    // query heads per kv head
 struct __align__(128) Smem {
     uint8_t pages[NPAGES][PAGE_BYTES];
     float xs[XS_FLOATS];
-    float part[2][MAX_PIECES];
+    float part[NPAGES][2 * NCONS];  // per-piece partial sums of rows split across warps
+    int rowcnt[NPAGES][2 * NCONS];  // pieces of each row finished so far
+    unsigned long long bestk[NCONS];
     float rlogit[MAX_E];
     int sel[2][MAX_TOPK];
     float gate[2][MAX_TOPK];
@@ -79,7 +80,7 @@ __device__ __forceinline__ MV mv_for(const Params &p, int op, int layer) {
         case OP_DOWN: m = {L.down, c.I, c.H, 0, MV_PLAIN}; break;
         case OP_ROUTER: m = {L.router, c.H, c.E, 0, MV_PLAIN}; break;
         case OP_EXPERT_UP: m = {L.exp_gu, c.H, c.TOPK * 2 * c.IE, 0, MV_EXP_UP}; break;
-        case OP_EXPERT_DOWN: m = {L.exp_down, c.TOPK * c.IE, c.H, 0, MV_EXP_DOWN}; break;
+        case OP_EXPERT_DOWN: m = {L.exp_down, c.IE, c.TOPK * c.H, 0, MV_EXP_DOWN}; break;
         }
     }
     m.rpp = min(PAGE_ELEMS / m.K, m.rows);
@@ -112,58 +113,93 @@ __device__ __forceinline__ void mbar_wait(const Params &p, uint64_t *b, uint32_t
 // --------------------------------------------------------------------------
 // producer
 
-__device__ void produce_page(const Params &p, Smem &s, const MV &m, int pg, const volatile int *sel,
-                             uint32_t seq, uint64_t pol) {
-    int slot = seq % NPAGES;
+// Where page `pg` of matrix `m` lives. Every page is one contiguous copy: the
+// rows of a plain matrix, or rows inside one chosen expert (expert ops stack
+// the TOPK chosen experts into one virtual matrix, and the host checks that no
+// page straddles two of them).
+__device__ __forceinline__ const bf16 *page_src(const Params &p, const MV &m, int r0, const volatile int *sel) {
+    if (m.kind == MV_PLAIN) return m.W + (size_t)r0 * m.K;
+    const int per = m.kind == MV_EXP_UP ? 2 * p.c.IE : p.c.H;  // rows per expert
+    return m.W + ((size_t)sel[r0 / per] * per + r0 % per) * m.K;
+}
+
+__device__ void produce_page(const Params &p, Smem &s, const MV &m, int pg, const volatile int *sel, uint32_t seq,
+                             uint64_t pol) {
+    const int slot = seq % NPAGES;
     if (seq >= NPAGES) mbar_wait(p, &s.empty[slot], ((seq / NPAGES) - 1) & 1);
-    uint8_t *dst = s.pages[slot];
-    int r0 = pg * m.rpp, nr = min(m.rpp, m.rows - r0);
-    if (m.kind == MV_PLAIN) {
-        uint32_t bytes = nr * m.K * 2;
-        mbar_expect(&s.full[slot], bytes);
-        tma_load(dst, m.W + (size_t)r0 * m.K, bytes, &s.full[slot], pol);
-    } else if (m.kind == MV_EXP_UP) {
-        // all rows of a page sit inside one expert (host checks 2 IE % rpp == 0)
-        int per = 2 * p.c.IE, e = r0 / per, lr = r0 % per;
-        uint32_t bytes = nr * m.K * 2;
-        mbar_expect(&s.full[slot], bytes);
-        tma_load(dst, m.W + ((size_t)sel[e] * per + lr) * m.K, bytes, &s.full[slot], pol);
-    } else {
-        // a down page holds nr output rows, each the concatenation of that row
-        // from every chosen expert, so the consumer sees one plain row of TOPK IE
-        int IE = p.c.IE, T = p.c.TOPK;
-        uint32_t seg = IE * 2;
-        mbar_expect(&s.full[slot], nr * T * seg);
-        for (int r = 0; r < nr; r++)
-            for (int e = 0; e < T; e++)
-                tma_load(dst + (r * T + e) * seg, m.W + ((size_t)sel[e] * p.c.H + r0 + r) * IE, seg,
-                         &s.full[slot], pol);
+    const int r0 = pg * m.rpp, nr = min(m.rpp, m.rows - r0);
+    const uint32_t bytes = nr * m.K * 2;
+    mbar_expect(&s.full[slot], bytes);
+    tma_load(s.pages[slot], page_src(p, m, r0, sel), bytes, &s.full[slot], pol);
+}
+
+// Walks the pages a block will load, in order, across instructions and steps.
+struct Walker {
+    int step = 0, i = 0, pg = 0, end = 0, a = 0, b = 0, routes = 0, phase = 0, layer = 0;
+    MV m{};
+};
+enum { WALK_DONE = -1, WALK_BLOCKED = 0, WALK_PAGE = 1 };
+
+__device__ int walk(const Params &p, const Smem &s, Walker &w, int ib, int ie, int &pg, int &selb) {
+    while (true) {
+        if (w.step >= p.n_steps) return WALK_DONE;
+        if (w.phase == 0) {
+            if (w.i == ie) {
+                w.i = ib;
+                w.step++;
+                continue;
+            }
+            const Instr in = p.instrs[w.i];
+            if (in.op == OP_ATTN) {
+                w.i++;
+                continue;
+            }
+            w.layer = in.layer, w.a = in.a, w.b = in.b;
+            if (in.op == OP_EXPERT_UP) {
+                w.m = mv_for(p, OP_ROUTER, in.layer);
+                w.pg = 0, w.end = (w.m.rows + w.m.rpp - 1) / w.m.rpp, w.phase = 1;
+            } else {
+                w.m = mv_for(p, in.op, in.layer);
+                w.pg = in.a, w.end = in.b, w.phase = 2;
+            }
+        }
+        if (w.phase == 1) {
+            if (w.pg < w.end) {
+                pg = w.pg++, selb = -1;
+                return WALK_PAGE;
+            }
+            // expert pages need this layer's routing, which the consumers publish
+            if (s.route_seq <= w.routes) return WALK_BLOCKED;
+            w.routes++;
+            w.m = mv_for(p, OP_EXPERT_UP, w.layer);
+            w.pg = w.a, w.end = w.b, w.phase = 2;
+        }
+        if (w.pg < w.end) {
+            pg = w.pg++, selb = (w.routes - 1) & 1;
+            return WALK_PAGE;
+        }
+        w.phase = 0;
+        w.i++;
     }
 }
 
 __device__ void producer(const Params &p, Smem &s, int ib, int ie) {
-    uint64_t pol = evict_first_policy();
+    const uint64_t pol = evict_first_policy();
+    Walker ld;
+    ld.i = ib;
     uint32_t seq = 0;
-    int routes = 0;
-    for (int step = 0; step < p.n_steps; step++) {
-        for (int i = ib; i < ie; i++) {
-            Instr in = p.instrs[i];
-            if (in.op == OP_ATTN) continue;
-            if (in.op == OP_EXPERT_UP) {
-                MV r = mv_for(p, OP_ROUTER, in.layer);
-                int np = (r.rows + r.rpp - 1) / r.rpp;
-                for (int pg = 0; pg < np; pg++) produce_page(p, s, r, pg, nullptr, seq++, pol);
-                long long t0 = clock64();
-                while (s.route_seq <= routes) {
-                    __nanosleep(32);
-                    if (clock64() - t0 > NOEXIT_TIMEOUT_CYCLES) hang(p, "producer route", -1, routes);
-                }
-                routes++;
-            }
-            MV m = mv_for(p, in.op, in.layer);
-            const volatile int *sel = s.sel[(routes - 1) & 1];
-            for (int pg = in.a; pg < in.b; pg++) produce_page(p, s, m, pg, sel, seq++, pol);
+    long long t0 = clock64();
+    while (true) {
+        int pg, selb;
+        const int r = walk(p, s, ld, ib, ie, pg, selb);
+        if (r == WALK_DONE) break;
+        if (r == WALK_BLOCKED) {
+            __nanosleep(32);
+            if (clock64() - t0 > NOEXIT_TIMEOUT_CYCLES) hang(p, "producer route", -1, ld.routes);
+            continue;
         }
+        produce_page(p, s, ld.m, pg, selb >= 0 ? s.sel[selb] : nullptr, seq++, pol);
+        t0 = clock64();
     }
 }
 
@@ -180,12 +216,33 @@ __device__ __forceinline__ float block_sum(Smem &s, float v, int warp, int lane)
     return t;
 }
 
-// xs = rmsnorm(x) * gamma
-__device__ void load_normed(const Params &p, Smem &s, const float *gamma, int tid, int warp, int lane) {
+// The true residual stream. Expert-down writes each chosen expert's output to
+// y instead of adding into x, so no two SMs ever add into the same row; the
+// next readers of x (the next layer's qkv and o proj, or the LM head) fold the
+// sum in, always in expert-slot order. o proj writes the folded value back.
+__device__ __forceinline__ float residual(const Params &p, int row, bool fold) {
+    float v = __ldcg(p.x + row);
+    if (fold) {
+        // unrolled so all TOPK loads are in flight at once; a rolled loop waits
+        // out one L2 round trip per expert
+        float y[MAX_TOPK];
+#pragma unroll
+        for (int e = 0; e < MAX_TOPK; e++) y[e] = e < p.c.TOPK ? __ldcg(p.y + e * p.c.H + row) : 0.f;
+        float t = 0.f;
+#pragma unroll
+        for (int e = 0; e < MAX_TOPK; e++) t += y[e];
+        v += p.c.resid_mult * t;
+    }
+    return v;
+}
+
+// xs = rmsnorm(x) * gamma, with pending expert outputs folded into x first
+__device__ void load_normed(const Params &p, Smem &s, const float *gamma, bool fold, int tid, int warp, int lane) {
     int H = p.c.H;
     float ss = 0;
+#pragma unroll 4
     for (int i = tid; i < H; i += CONS_THREADS) {
-        float v = __ldcg(p.x + i);
+        float v = residual(p, i, fold);
         s.xs[i] = v;
         ss += v * v;
     }
@@ -194,98 +251,145 @@ __device__ void load_normed(const Params &p, Smem &s, const float *gamma, int ti
     consumer_sync<CONS_THREADS>();
 }
 
-__device__ void load_vec(Smem &s, const float *src, int n, int tid) {
-    for (int i = tid; i < n; i += CONS_THREADS) s.xs[i] = __ldcg(src + i);
-    consumer_sync<CONS_THREADS>();
+// h holds raw (gate, up) pairs; the MLP activation is silu(gate) * up
+__device__ __forceinline__ float silu_mul(const float *gu) {
+    const float2 v = __ldcg((const float2 *)gu);
+    return v.x / (1.f + expf(-v.x)) * v.y;
 }
 
-template <int G8>
-__device__ __forceinline__ float piece_dot(const uint4 *w, const float *xv, int lane) {
-    float acc = 0;
-#pragma unroll
-    for (int j = 0; j < G8; j++) acc += dot8(w[lane + 32 * j], xv + (lane + 32 * j) * 8);
-    return acc;
+__device__ void load_vec(Smem &s, const float *src, int n, int tid) {
+#pragma unroll 4
+    for (int i = tid; i < n; i += CONS_THREADS) s.xs[i] = __ldcg(src + i);
+    consumer_sync<CONS_THREADS>();
 }
 
 struct LmBest {
     unsigned long long key = 0;
 };
 
-// Reduce pages [a, b) of matrix op `op` against s.xs and run its epilogue.
-__device__ void consume_pages(const Params &p, Smem &s, int op, int layer, int a, int b, uint32_t &seq,
-                              int tid, int warp, int lane, LmBest &best) {
-    const Cfg &c = p.c;
-    MV m = mv_for(p, op, layer);
-    const int P = min(m.K, 1024), ppr = m.K / P, G8 = P / 256;
-    for (int pg = a; pg < b; pg++, seq++) {
-        int slot = seq % NPAGES, buf = seq & 1;
-        mbar_wait(p, &s.full[slot], (seq / NPAGES) & 1);
-        int r0 = pg * m.rpp, nr = min(m.rpp, m.rows - r0), npieces = nr * ppr;
-        const uint8_t *page = s.pages[slot];
-        for (int pc = warp; pc < npieces; pc += NCONS) {
-            const uint4 *w = (const uint4 *)(page + (size_t)pc * P * 2);
-            const float *xv = s.xs + (pc % ppr) * P;
-            float acc = G8 == 4 ? piece_dot<4>(w, xv, lane) : G8 == 2 ? piece_dot<2>(w, xv, lane)
-                                                                     : piece_dot<1>(w, xv, lane);
-            acc = warp_sum(acc);
-            if (lane == 0) s.part[buf][pc] = acc;
-        }
-        __syncwarp();
-        if (lane == 0) mbar_arrive(&s.empty[slot]);
-        consumer_sync<CONS_THREADS>();
+__device__ __forceinline__ bool adds_to_residual(int op) { return op == OP_OPROJ || op == OP_DOWN; }
 
-        const float *pt = s.part[buf];
-        if (op == OP_GATEUP || op == OP_EXPERT_UP) {
-            if (tid < nr / 2) {
-                float g = 0, u = 0;
-                for (int j = 0; j < ppr; j++) g += pt[(2 * tid) * ppr + j], u += pt[(2 * tid + 1) * ppr + j];
-                p.h[(r0 >> 1) + tid] = g / (1.f + expf(-g)) * u;
-            }
-        } else if (tid < nr) {
-            float v = 0;
-            for (int j = 0; j < ppr; j++) v += pt[tid * ppr + j];
-            int row = r0 + tid;
-            switch (op) {
-            case OP_QKV: p.qkv[row] = v; break;
-            case OP_OPROJ:
-            case OP_DOWN:
-            case OP_EXPERT_DOWN: p.x[row] = __ldcg(p.x + row) + c.resid_mult * v; break;
-            case OP_ROUTER: s.rlogit[row] = v; break;
-            case OP_LMHEAD: {
-                v *= 1.f / c.logit_scale;
-                p.logits[row] = v;
-                unsigned long long k = ((unsigned long long)float_key(v) << 32) | (0xffffffffu - (unsigned)row);
-                if (k > best.key) best.key = k;
-                break;
-            }
-            }
-        }
+
+__device__ __forceinline__ void epilogue(const Params &p, Smem &s, int op, int row, float v, float xold, LmBest &best) {
+    switch (op) {
+    case OP_QKV: p.qkv[row] = v; break;
+    case OP_GATEUP:
+    case OP_EXPERT_UP: p.h[row] = v; break;  // raw; the down op's prologue applies silu(gate) * up
+    case OP_OPROJ:
+    case OP_DOWN: p.x[row] = xold + p.c.resid_mult * v; break;
+    case OP_EXPERT_DOWN: p.y[row] = v; break;  // row = expert slot * H + output row
+    case OP_ROUTER: s.rlogit[row] = v; break;
+    case OP_LMHEAD: {
+        v *= 1.f / p.c.logit_scale;
+        p.logits[row] = v;
+        unsigned long long k = ((unsigned long long)float_key(v) << 32) | (0xffffffffu - (unsigned)row);
+        if (k > best.key) best.key = k;
+        break;
+    }
     }
 }
 
-// Pick the top-k experts from s.rlogit and softmax their logits (Granite/Mixtral style).
-__device__ void route(const Params &p, Smem &s, int layer, int step, int rb) {
+// Reduce pages [a, b) of a matrix op against s.xs and run its epilogue.
+//
+// A row of K weights is cut into K / P pieces of P = min(K, 1024) elements. A
+// page holds at most 2 NCONS pieces and warp w takes pieces w and w + NCONS, so
+// a warp always multiplies the same slice of the input. Holding that slice in
+// registers would save shared-memory reads, but at 288 threads ptxas caps the
+// kernel at 168 registers and the slice spilled to local memory. Warps never
+// wait for each other: a warp that owns a whole row finishes it alone, and a
+// row split over several warps is finished by whichever warp completes it
+// last, summing the pieces in a fixed order so results do not depend on timing.
+template <int G8>
+__device__ void consume_pages_t(const Params &p, Smem &s, const MV &m, int op, int layer, int a, int b,
+                                uint32_t &seq, int warp, int lane, LmBest &best) {
+    constexpr int P = G8 * 256;
+    const int ppr = m.K / P;
+    const bool resid = adds_to_residual(op), fold = op == OP_OPROJ && p.c.moe && layer > 0;
+    for (int pg = a; pg < b; pg++, seq++) {
+        const int slot = seq % NPAGES;
+        const int r0 = pg * m.rpp, nr = min(m.rpp, m.rows - r0), npieces = nr * ppr;
+        // expert-down pages move to the next expert's slice of the input
+        const float *xv = s.xs + (m.kind == MV_EXP_DOWN ? r0 / p.c.H * m.K : 0) + warp % ppr * P;
+        // one piece: dot it with this warp's slice of the input, then finish its row if it was the last piece
+        auto piece = [&](int pc, float xold) {
+            const uint4 *w = (const uint4 *)(s.pages[slot] + (size_t)pc * P * 2);
+            float acc = 0.f;
+#pragma unroll
+            for (int j = 0; j < G8; j++) acc += dot8(w[lane + 32 * j], xv + (lane + 32 * j) * 8);
+            acc = warp_sum(acc);
+            if (lane != 0) return;
+            const int rl = pc / ppr, row = r0 + rl;
+            if (ppr == 1) return epilogue(p, s, op, row, acc, xold, best);
+            s.part[slot][pc] = acc;
+            __threadfence_block();
+            if (atomicAdd(&s.rowcnt[slot][rl], 1) == ppr - 1) {
+                __threadfence_block();
+                const volatile float *pt = s.part[slot] + rl * ppr;
+                float v = 0.f;
+                for (int j = 0; j < ppr; j++) v += pt[j];
+                s.rowcnt[slot][rl] = 0;
+                epilogue(p, s, op, row, v, xold, best);
+            }
+        };
+        const bool has0 = warp < npieces, has1 = warp + NCONS < npieces;
+        // residual rows of this warp's pieces, in flight while we wait and multiply
+        float xold0 = 0.f, xold1 = 0.f;
+        if (resid && lane == 0) {
+            if (has0) xold0 = residual(p, r0 + warp / ppr, fold);
+            if (has1) xold1 = residual(p, r0 + (warp + NCONS) / ppr, fold);
+        }
+        mbar_wait(p, &s.full[slot], (seq / NPAGES) & 1);
+        if (has0) piece(warp, xold0);
+        if (has1) piece(warp + NCONS, xold1);
+        __syncwarp();
+        // arrive only after the epilogue: part[slot] and rowcnt[slot] are reused with the page
+        if (lane == 0) mbar_arrive(&s.empty[slot]);
+    }
+}
+
+__device__ __noinline__ void consume_pages(const Params &p, Smem &s, int op, int layer, int a, int b, uint32_t &seq, int warp,
+                              int lane, LmBest &best) {
+    // the host only accepts K = 512 or a multiple of 1024
+    const MV m = mv_for(p, op, layer);
+    if (m.K % 1024 == 0) consume_pages_t<4>(p, s, m, op, layer, a, b, seq, warp, lane, best);
+    else consume_pages_t<2>(p, s, m, op, layer, a, b, seq, warp, lane, best);
+}
+
+// Pick the top-k experts from s.rlogit and softmax their logits (Granite/Mixtral
+// style). Run by one warp: each lane holds up to two experts' logits and the
+// k winners come out of k warp-wide argmax reductions.
+__device__ void route(const Params &p, Smem &s, int layer, int step, int rb, int lane) {
     const Cfg &c = p.c;
+    float v0 = lane < c.E ? s.rlogit[lane] : -INFINITY;
+    float v1 = lane + 32 < c.E ? s.rlogit[lane + 32] : -INFINITY;
     // block 0 keeps every step's logits, choices and gates so tests can replay them
     float *dbg = p.route_dbg + ((size_t)(p.start_step + step) * c.L + layer) * (2 * c.TOPK + c.E);
-    if (blockIdx.x == 0)
-        for (int e = 0; e < c.E; e++) dbg[2 * c.TOPK + e] = s.rlogit[e];
-    float vals[MAX_TOPK];
-    unsigned long long used = 0;
-    for (int k = 0; k < c.TOPK; k++) {
-        int bi = -1;
-        float bv = 0;
-        for (int e = 0; e < c.E; e++)
-            if (!((used >> e) & 1) && (bi < 0 || s.rlogit[e] > bv)) bi = e, bv = s.rlogit[e];
-        used |= 1ull << bi;
-        s.sel[rb][k] = bi;
-        vals[k] = bv;
+    if (blockIdx.x == 0) {
+        if (lane < c.E) dbg[2 * c.TOPK + lane] = v0;
+        if (lane + 32 < c.E) dbg[2 * c.TOPK + lane + 32] = v1;
     }
-    float mx = vals[0], den = 0;
-    for (int k = 0; k < c.TOPK; k++) den += expf(vals[k] - mx);
-    for (int k = 0; k < c.TOPK; k++) s.gate[rb][k] = expf(vals[k] - mx) / den;
-    if (blockIdx.x == 0)
-        for (int k = 0; k < c.TOPK; k++) dbg[k] = (float)s.sel[rb][k], dbg[c.TOPK + k] = s.gate[rb][k];
+    float vals[MAX_TOPK];
+    for (int k = 0; k < c.TOPK; k++) {
+        // ties go to the lower expert index, like torch.topk
+        float bv = v0 >= v1 ? v0 : v1;
+        int bi = v0 >= v1 ? lane : lane + 32;
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        vals[k] = bv;
+        if (lane == 0) s.sel[rb][k] = bi;
+        if (bi == lane) v0 = -INFINITY;
+        if (bi == lane + 32) v1 = -INFINITY;
+    }
+    if (lane == 0) {
+        float den = 0;
+        for (int k = 0; k < c.TOPK; k++) den += expf(vals[k] - vals[0]);
+        for (int k = 0; k < c.TOPK; k++) s.gate[rb][k] = expf(vals[k] - vals[0]) / den;
+        if (blockIdx.x == 0)
+            for (int k = 0; k < c.TOPK; k++) dbg[k] = (float)s.sel[rb][k], dbg[c.TOPK + k] = s.gate[rb][k];
+    }
 }
 
 __device__ __forceinline__ void signal(const Params &p, int ctr, int tid) {
@@ -498,30 +602,37 @@ __device__ __forceinline__ void run_instr(const Params &p, Smem &s, const Instr 
     switch (in.op) {
     case OP_ATTN: attention_dispatch(p, s, in, step, tid, warp, lane); return;
     case OP_QKV:
-        if (in.a < in.b) load_normed(p, s, LW->ln1, tid, warp, lane);
+        if (in.a < in.b) load_normed(p, s, LW->ln1, c.moe && in.layer > 0, tid, warp, lane);
         break;
     case OP_GATEUP:
-        if (in.a < in.b) load_normed(p, s, LW->ln2, tid, warp, lane);
+        if (in.a < in.b) load_normed(p, s, LW->ln2, false, tid, warp, lane);
         break;
     case OP_OPROJ:
         if (in.a < in.b) load_vec(s, p.attn_o, c.NQ * c.HD, tid);
         break;
     case OP_DOWN:
-        if (in.a < in.b) load_vec(s, p.h, c.I, tid);
+        if (in.a < in.b) {
+#pragma unroll 4
+            for (int j = tid; j < c.I; j += CONS_THREADS) s.xs[j] = silu_mul(p.h + 2 * j);
+            consumer_sync<CONS_THREADS>();
+        }
         break;
     case OP_LMHEAD:
-        if (in.a < in.b) load_normed(p, s, p.final_norm, tid, warp, lane);
+        if (in.a < in.b) load_normed(p, s, p.final_norm, c.moe, tid, warp, lane);
         break;
     case OP_EXPERT_UP: {
-        load_normed(p, s, LW->ln2, tid, warp, lane);
+        load_normed(p, s, LW->ln2, false, tid, warp, lane);
         MV r = mv_for(p, OP_ROUTER, in.layer);
-        consume_pages(p, s, OP_ROUTER, in.layer, 0, (r.rows + r.rpp - 1) / r.rpp, seq, tid, warp, lane, best);
+        consume_pages(p, s, OP_ROUTER, in.layer, 0, (r.rows + r.rpp - 1) / r.rpp, seq, warp, lane, best);
         consumer_sync<CONS_THREADS>();
-        int rb = routes & 1;
-        if (tid == 0) {
-            route(p, s, in.layer, step, rb);
-            __threadfence_block();
-            s.route_seq = routes + 1;
+        const int rb = routes & 1;
+        if (warp == 0) {
+            route(p, s, in.layer, step, rb, lane);
+            __syncwarp();
+            if (lane == 0) {
+                __threadfence_block();
+                s.route_seq = routes + 1;
+            }
         }
         routes++;
         consumer_sync<CONS_THREADS>();
@@ -530,21 +641,21 @@ __device__ __forceinline__ void run_instr(const Params &p, Smem &s, const Instr 
     case OP_EXPERT_DOWN:
         if (in.a < in.b) {
             const int rb = (routes - 1) & 1, n = c.TOPK * c.IE;
-            for (int k = tid; k < n; k += CONS_THREADS) s.xs[k] = s.gate[rb][k / c.IE] * __ldcg(p.h + k);
+#pragma unroll 4
+            for (int k = tid; k < n; k += CONS_THREADS) s.xs[k] = s.gate[rb][k / c.IE] * silu_mul(p.h + 2 * k);
             consumer_sync<CONS_THREADS>();
         }
         break;
     }
-    consume_pages(p, s, in.op, in.layer, in.a, in.b, seq, tid, warp, lane, best);
+    consume_pages(p, s, in.op, in.layer, in.a, in.b, seq, warp, lane, best);
     if (in.op == OP_LMHEAD) {
-        // only threads < rpp ever hold a key, and rpp <= 32
-        if (warp == 0) {
-            unsigned long long k = best.key;
-            for (int o = 16; o; o >>= 1) {
-                unsigned long long t = __shfl_xor_sync(0xffffffffu, k, o);
-                k = t > k ? t : k;
-            }
-            if (lane == 0 && k) atomicMax(p.argmax + step, k);
+        // lane 0 of each warp holds that warp's best (logit, row) key
+        if (lane == 0) s.bestk[warp] = best.key;
+        consumer_sync<CONS_THREADS>();
+        if (tid == 0) {
+            unsigned long long k = 0;
+            for (int w = 0; w < NCONS; w++) k = s.bestk[w] > k ? s.bestk[w] : k;
+            if (k) atomicMax(p.argmax + step, k);
         }
         // aux holds how many LM head units there are
         if (signal_last(p, s, in.sig_ctr, (unsigned)((step + 1) * in.aux), tid)) next_token(p, s, step, tid);
@@ -583,6 +694,7 @@ __global__ void __launch_bounds__(NTHREADS, 1) megakernel(const Params p) {
     const int ib = p.instr_off[blockIdx.x], ie = p.instr_off[blockIdx.x + 1];
     if (tid == 0) {
         for (int i = 0; i < NPAGES; i++) mbar_init(&s.full[i], 1), mbar_init(&s.empty[i], NCONS);
+        for (int i = 0; i < NPAGES * 2 * NCONS; i++) (&s.rowcnt[0][0])[i] = 0;
         s.route_seq = 0;
         mbar_fence_init();
     }
@@ -625,7 +737,7 @@ void launch(const std::vector<int64_t> &ci, const std::vector<double> &cf, const
     Params p{};
     auto &c = p.c;
     size_t k = 0;
-    TORCH_CHECK(ci.size() == 18 && cf.size() == 5 && ptrs.size() == 22, "noexit.launch: bad argument count");
+    TORCH_CHECK(ci.size() == 18 && cf.size() == 5 && ptrs.size() == 23, "noexit.launch: bad argument count");
     c.H = ci[k++], c.NQ = ci[k++], c.NKV = ci[k++], c.HD = ci[k++], c.I = ci[k++], c.V = ci[k++];
     c.L = ci[k++], c.E = ci[k++], c.TOPK = ci[k++], c.IE = ci[k++], c.max_pos = ci[k++];
     c.nsplit = ci[k++], c.qk_norm = ci[k++], c.moe = ci[k++], c.head_ctr_base = ci[k++];
@@ -637,7 +749,7 @@ void launch(const std::vector<int64_t> &ci, const std::vector<double> &cf, const
     k = 0;
     auto P = [&](auto &dst) { dst = reinterpret_cast<std::remove_reference_t<decltype(dst)>>(ptrs[k++]); };
     P(p.layers), P(p.embed), P(p.lm_head), P(p.final_norm), P(p.rope_cos), P(p.rope_sin);
-    P(p.kcache), P(p.vcache), P(p.x), P(p.qkv), P(p.attn_part), P(p.attn_o), P(p.h), P(p.logits);
+    P(p.kcache), P(p.vcache), P(p.x), P(p.qkv), P(p.attn_part), P(p.attn_o), P(p.h), P(p.y), P(p.logits);
     P(p.route_dbg), P(p.argmax), P(p.tokens), P(p.prompt), P(p.ctr), P(p.instrs), P(p.instr_off);
     P(p.trace);
     TORCH_CHECK(n_steps >= 1 && n_steps <= max_steps, "noexit.launch: n_steps out of range");
@@ -665,7 +777,6 @@ pybind11::dict constants() {
     d["page_elems"] = noexit::PAGE_ELEMS;
     d["npages"] = noexit::NPAGES;
     d["xs_floats"] = noexit::XS_FLOATS;
-    d["max_pieces"] = noexit::MAX_PIECES;
     d["max_e"] = noexit::MAX_E;
     d["max_topk"] = noexit::MAX_TOPK;
     d["max_g"] = noexit::MAX_G;

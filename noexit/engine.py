@@ -103,7 +103,8 @@ class Engine:
         self.qkv = torch.zeros(cfg.qkv_rows, **f32)
         self.attn_part = torch.zeros(cfg.NKV * nsplit * G * (cfg.HD + 2), **f32)
         self.attn_o = torch.zeros(cfg.NQ * cfg.HD, **f32)
-        self.h = torch.zeros(max(cfg.I, cfg.TOPK * cfg.IE), **f32)
+        self.h = torch.zeros(2 * max(cfg.I, cfg.TOPK * cfg.IE), **f32)  # raw (gate, up) pairs
+        self.y = torch.zeros(max(cfg.TOPK * cfg.H, 1), **f32)
         self.logits = torch.zeros(cfg.V, **f32)
         self.route_dbg = torch.zeros(max(max_pos * cfg.L * (2 * cfg.TOPK + cfg.E), 1), **f32)
         self.argmax = torch.zeros(max_pos, dtype=torch.int64, **dev)
@@ -120,7 +121,7 @@ class Engine:
         self._ptrs = [t.data_ptr() for t in (
             self.layer_table, self.w["embed"], self.w["lm_head"], self.w["final_norm"], self.rope_cos,
             self.rope_sin, self.kcache, self.vcache, self.x, self.qkv, self.attn_part, self.attn_o, self.h,
-            self.logits, self.route_dbg, self.argmax, self.tokens, self.prompt, self.ctr, self.instrs,
+            self.y, self.logits, self.route_dbg, self.argmax, self.tokens, self.prompt, self.ctr, self.instrs,
             self.instr_off)] + [0]
 
     def routes(self, n_steps: int) -> tuple[torch.Tensor, torch.Tensor]:

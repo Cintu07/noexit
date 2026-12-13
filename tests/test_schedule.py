@@ -5,7 +5,7 @@ import pytest
 from noexit.model import ModelConfig
 from noexit.schedule import ATTN, LMHEAD, OPS_PER_LAYER, build, check, pages_of
 
-CONSTS = {"page_elems": 8192, "npages": 5, "xs_floats": 4096, "max_pieces": 32, "max_e": 64, "max_topk": 8,
+CONSTS = {"page_elems": 8192, "npages": 5, "xs_floats": 4096, "max_e": 64, "max_topk": 8,
           "max_g": 4, "ncons": 8}
 
 QWEN3_06B = ModelConfig(arch="qwen3", H=1024, NQ=16, NKV=8, HD=128, I=3072, V=151936, L=28, E=0, TOPK=0, IE=0,

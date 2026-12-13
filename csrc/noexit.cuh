@@ -15,7 +15,7 @@ enum Op : int {
     OP_GATEUP = 3,       // rmsnorm(x) -> h = silu(gate) * up            (dense MLP)
     OP_DOWN = 4,         // x += Wdown . h                               (dense MLP)
     OP_EXPERT_UP = 5,    // router + top-k on device, then gate/up of the chosen experts
-    OP_EXPERT_DOWN = 6,  // x += sum_e g_e * Wdown_e . h_e
+    OP_EXPERT_DOWN = 6,  // y_e = g_e * Wdown_e . h_e, folded into x by the next reader
     OP_LMHEAD = 7,       // rmsnorm(x) -> logits, argmax, pick the next token
     OP_ROUTER = 8,       // not scheduled; the router pages inside OP_EXPERT_UP
 };
@@ -59,7 +59,8 @@ struct Params {
     float *qkv;                                     // [(NQ + 2 NKV) HD]
     float *attn_part;                               // [NKV, nsplit, G, HD + 2]
     float *attn_o;                                  // [NQ HD]
-    float *h;                                       // [max(I, TOPK IE)]
+    float *h;                                       // [2 max(I, TOPK IE)], raw gate/up pairs
+    float *y;                                       // [TOPK, H] outputs of the chosen experts
     float *logits;                                  // [V], last step only
     float *route_dbg;                               // [max_pos, L, 2 TOPK + E]: expert ids, gates, router logits
     unsigned long long *argmax;                     // [n_steps], packed (logit key, ~index)

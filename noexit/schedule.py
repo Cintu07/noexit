@@ -46,7 +46,7 @@ def matrix_shape(cfg: ModelConfig, op: int) -> tuple[int, int]:
         GATEUP: (2 * cfg.I, cfg.H),
         DOWN: (cfg.H, cfg.I),
         EXPERT_UP: (cfg.TOPK * 2 * cfg.IE, cfg.H),
-        EXPERT_DOWN: (cfg.H, cfg.TOPK * cfg.IE),
+        EXPERT_DOWN: (cfg.TOPK * cfg.H, cfg.IE),
         LMHEAD: (cfg.V, cfg.H),
     }[op]
 
@@ -65,19 +65,13 @@ def check(cfg: ModelConfig, consts: dict) -> None:
     for op in ops:
         rows, K = matrix_shape(cfg, op)
         name = OP_NAMES[op]
-        if K % 256 or K > pe:
-            raise ValueError(f"{name}: K={K} must be a multiple of 256 and at most {pe}")
+        if (K % 1024 and K != 512) or K > pe:
+            raise ValueError(f"{name}: K={K} must be 512 or a multiple of 1024, and at most {pe}")
         if K > consts["xs_floats"]:
             raise ValueError(f"{name}: input of {K} floats does not fit in shared memory")
-        rpp = min(pe // K, rows)
-        if rpp * K // min(K, 1024) > consts["max_pieces"]:
-            raise ValueError(f"{name}: too many pieces per page")
-        if op in (GATEUP, EXPERT_UP) and rpp % 2:
-            raise ValueError(f"{name}: pages must hold whole gate/up pairs")
     if cfg.moe:
-        rpp = pe // cfg.H
-        if (2 * cfg.IE) % rpp:
-            raise ValueError("expert gate/up pages would straddle two experts")
+        if (2 * cfg.IE) % (pe // cfg.H) or cfg.H % (pe // cfg.IE):
+            raise ValueError("expert pages would straddle two experts")
         if cfg.E > consts["max_e"] or cfg.TOPK > consts["max_topk"]:
             raise ValueError("too many experts for the kernel's router buffers")
         if (cfg.IE * 2) % 16:
