@@ -1,5 +1,7 @@
 """CPU-only checks on the instruction schedule: coverage, ordering and deadlock freedom."""
 
+import dataclasses
+
 import pytest
 
 from noexit.model import ModelConfig
@@ -58,6 +60,13 @@ def simulate(s, steps=2):
 @pytest.mark.parametrize("cfg", [QWEN3_06B, GRANITE_1B], ids=["qwen3-0.6b", "granite-1b-a400m"])
 def test_shapes_accepted(cfg):
     check(cfg, CONSTS)
+
+
+def test_unsupported_gqa_group_rejected():
+    # the kernel only has attention for 1, 2 or 4 query heads per kv head; a
+    # group of 3 used to pass the check and then hang on device
+    with pytest.raises(ValueError, match="GQA group 3"):
+        check(dataclasses.replace(QWEN3_06B, NQ=24, NKV=8), CONSTS)
 
 
 @pytest.mark.parametrize("cfg", [QWEN3_06B, GRANITE_1B], ids=["qwen3-0.6b", "granite-1b-a400m"])

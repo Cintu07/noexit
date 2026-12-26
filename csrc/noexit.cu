@@ -40,7 +40,6 @@ constexpr int NPAGES = NOEXIT_NPAGES;
 constexpr int XS_FLOATS = 4096;
 constexpr int MAX_E = 64;
 constexpr int MAX_TOPK = 8;
-constexpr int MAX_EPL = 4;  // head_dim / 32
 constexpr int MAX_G = 4;    // query heads per kv head
 
 // bytes of upcoming dense pages each SM pulls into L2 while it waits for routing

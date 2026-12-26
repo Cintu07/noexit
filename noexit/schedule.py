@@ -76,8 +76,8 @@ def check(cfg: ModelConfig, consts: dict) -> None:
             raise ValueError("too many experts for the kernel's router buffers")
         if (cfg.IE * 2) % 16:
             raise ValueError("expert rows must be 16-byte multiples for TMA")
-    if cfg.NQ % cfg.NKV or G > consts["max_g"]:
-        raise ValueError(f"GQA group {G} not supported")
+    if cfg.NQ % cfg.NKV or G not in (1, 2, 4) or G > consts["max_g"]:
+        raise ValueError(f"GQA group {G} not supported (the kernel has attention for 1, 2 or 4 query heads per kv head)")
     if cfg.HD % 32 or cfg.HD // 32 > 4 or cfg.HD // 32 == 3:
         raise ValueError(f"head_dim {cfg.HD} not supported (need 32, 64 or 128)")
     if G + 2 > consts["ncons"]:
